@@ -38,12 +38,26 @@ N=$(git rev-list --count "$BASE..$PLAIT")
 echo "upstream $UPSTREAM_REF = ${UP:0:12}; Plait branch ${PLAIT:0:12} is $N commit(s) on ${BASE:0:12}"
 
 git checkout -q -b build "$PLAIT"
-if ! git rebase -q --onto "$UP" "$BASE" build; then
-  git status --short | head -20 >&2
-  git rebase --abort || true
-  echo "The Plait patches do not apply on upstream ${UP:0:12} ($UPSTREAM_REF)." >&2
-  exit 10
-fi
+# A conflict confined to go.mod / go.sum is settled by taking upstream's file: Plait's own edits there are only
+# dependency bookkeeping, and the tests and the build below fail loudly if a dependency was really needed.
+# Any other conflict stops the run.
+git rebase -q --onto "$UP" "$BASE" build >/dev/null 2>&1 || true
+tries=0
+while [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; do
+  tries=$((tries + 1))
+  unmerged=$(git diff --name-only --diff-filter=U || true)
+  other=$(grep -vxE 'go\.mod|go\.sum' <<<"$unmerged" || true)
+  if [ -n "$other" ] || [ -z "$unmerged" ] || [ "$tries" -gt 20 ]; then
+    echo "Rebase stopped on: ${other:-${unmerged:-no conflicted file}}" >&2
+    git rebase --abort || true
+    echo "The Plait patches do not apply on upstream ${UP:0:12} ($UPSTREAM_REF)." >&2
+    exit 10
+  fi
+  echo "Settling a go.mod/go.sum conflict with upstream's version"
+  git checkout --ours -- go.mod go.sum 2>/dev/null || true     # during a rebase, "ours" is the upstream side
+  git add go.mod go.sum 2>/dev/null || true
+  GIT_EDITOR=true git rebase --continue >/dev/null 2>&1 || true
+done
 HEAD_SHA=$(git rev-parse HEAD)
 
 ./tool/go version
