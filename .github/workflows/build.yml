@@ -1,0 +1,98 @@
+name: Build PlaitOS tunnels
+
+# Rebases the Plait patch series (Craterbrain/tailscale, branch plaitos) onto the newest upstream Tailscale, tests it,
+# builds the two arm64 binaries PlaitOS ships and publishes them as a release. If the patches stop applying, an issue
+# is opened instead.
+on:
+  schedule:
+    - cron: "17 5 * * 1"        # Mondays
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream Tailscale branch, tag or commit to rebase onto"
+        default: main
+      publish:
+        description: "Publish a release when the build succeeds"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write               # releases
+  issues: write                 # report patches that no longer apply
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}   # optional, see the last step
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache Tailscale's Go toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tailscale-go
+          key: tailscale-go-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: tailscale-go-${{ runner.os }}-
+
+      - name: Rebase the patches, test and build
+        id: build
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+          WORK: ${{ runner.temp }}/work
+        run: |
+          set +e
+          scripts/rebase-and-build.sh "$RUNNER_TEMP/out"
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" = 0 ] || [ "$code" = 10 ] || exit "$code"
+          exit 0
+
+      - name: Patches no longer apply
+        if: steps.build.outputs.code == '10'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+        run: |
+          title="Plait patches no longer apply on upstream $UPSTREAM_REF"
+          body="The weekly rebase failed (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Rebase the \`plaitos\` branch of Craterbrain/tailscale by hand and push it."
+          existing=$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number')
+          if [ -n "$existing" ]; then gh issue comment "$existing" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
+          exit 1
+
+      - name: Publish the release
+        if: steps.build.outputs.code == '0' && (github.event_name == 'schedule' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out="$RUNNER_TEMP/out"
+          . "$out/build.env"
+          tag="tailscale-${VERSION}-${UPSTREAM:0:7}-plait${PATCHES}-${PLAIT:0:7}"
+          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag already published"; exit 0; fi
+          {
+            echo "Tailscale ${VERSION} (upstream ${UPSTREAM:0:12}) with ${PATCHES} Plait patch(es) from Craterbrain/tailscale@${PLAIT:0:12}."
+            echo; echo '```'; cat "$out/BUILD-INFO.txt"; echo '```'
+            echo; echo "Check the files against \`SHA256SUMS\`. Tailscale is BSD-3-Clause (\`LICENSE.tailscale\`); this is not an official Tailscale release."
+          } > "$RUNNER_TEMP/notes.md"
+          (cd "$out" && tar czf patches.tar.gz patches)
+          gh release create "$tag" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" \
+            "$out/tailscaled" "$out/plait-tunnels" "$out/SHA256SUMS" "$out/BUILD-INFO.txt" "$out/LICENSE.tailscale" "$out/patches.tar.gz"
+          { echo "### Published $tag"; echo '```'; cat "$out/SHA256SUMS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Optional: keep the fork's plaitos branch current. A repository secret FORK_PUSH_TOKEN (a fine-grained token with
+      # Contents and Workflows write access to Craterbrain/tailscale) is needed because the built-in token cannot push
+      # upstream's workflow changes. Without it, builds still work: they rebase on the fly.
+      - name: Update the Plait branch on the fork
+        if: steps.build.outputs.code == '0' && env.FORK_PUSH_TOKEN != '' && (github.event_name == 'schedule' || inputs.publish)
+        run: |
+          . "$RUNNER_TEMP/out/build.env"
+          cd "$RUNNER_TEMP/work/src"
+          auth=$(printf 'x-access-token:%s' "$FORK_PUSH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          echo "Pushing ${REBASED:0:12} to Craterbrain/tailscale plaitos (was ${PLAIT:0:12})"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" push \
+            --force-with-lease="plaitos:$PLAIT" https://github.com/Craterbrain/tailscale.git build:plaitos
