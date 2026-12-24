@@ -30,10 +30,10 @@ jobs:
     env:
       FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}   # optional, see the last step
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Cache Tailscale's Go toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/tailscale-go
           key: tailscale-go-${{ runner.os }}-${{ github.run_id }}
